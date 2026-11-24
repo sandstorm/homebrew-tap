@@ -51,6 +51,7 @@ Custom profiles (claude-safe specific):
 | `--enable=flutter` | Flutter/Dart toolchain + `.git` access |
 | `--enable=mistral` | Vibe config (`~/.vibe`) — auto-enabled by `vibe-safe` |
 | `--enable=codex` | Codex config (`~/.codex`) — auto-enabled by `codex-safe` |
+| `--enable=pi` | Pi config (`~/.pi`, read-only `~/.agents/skills`) — auto-enabled by `pi-safe` |
 | `--enable=vault` | Re-allow `.vault` file access |
 | `--enable=localhost` | Re-allow **all** localhost ports (synonym for bare `--allow-localhost`) |
 | `--enable=sdd` | SDD decision-graph skill (required for the `/sdd` skill). Re-allows localhost binding (Claude Code's own nested sandbox proxy needs it) + `.git` access |
@@ -124,6 +125,18 @@ Inspect what is active:
 ```bash
 claude-safe --show-deny     # prints the generated profile to stderr, then runs
 ```
+
+### Other agents
+
+The same sandbox wraps other coding agents. Each has a `-safe` command, an `-unsafe` escape hatch, and the plain command prints a warning once `aliases.zsh` is sourced:
+
+| Agent | Sandboxed | Unsandboxed | Install |
+|-------|-----------|-------------|---------|
+| Vibe (Mistral) | `vibe-safe` | `vibe-unsafe` | `brew install mistral-vibe` |
+| Codex (OpenAI) | `codex-safe` | `codex-unsafe` | `brew install --cask codex` |
+| Pi (pi-coding-agent) | `pi-safe` | `pi-unsafe` | `brew install pi-coding-agent` |
+
+All `claude-safe` options work the same, e.g. `pi-safe --enable=git -- --continue`. Pi packages/extensions (`pi install npm:…`) write to the global npm prefix, which the sandbox blocks — install them with `pi-unsafe`.
 
 ### DS4 (dwarfstar.sh)
 

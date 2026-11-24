@@ -6,7 +6,7 @@ class ClaudeSafe < Formula
   homepage "https://github.com/sandstorm/homebrew-tap"
   url "https://github.com/sandstorm/homebrew-tap-placeholder/archive/refs/tags/1.0.0.tar.gz"
   sha256 "bedbe2717586bed363eef050a021b6c5de168ce9228a5ec3529274996d882a95"
-  version "2.17.0"
+  version "2.18.0"
 
   depends_on :macos
   depends_on "eugene1g/safehouse/agent-safehouse"
@@ -18,7 +18,7 @@ class ClaudeSafe < Formula
       # Custom profiles installed alongside this script.
       # Names listed here are mapped to --append-profile=PROFILES_DIR/NAME.sb
       # Everything else is passed through to safehouse as --enable=NAME.
-      CUSTOM_PROFILES=(env git flutter mistral codex vault)
+      CUSTOM_PROFILES=(env git flutter mistral codex pi vault)
       PROFILES_DIR="#{share}/profiles"
 
       # DS4 (https://dwarfstar.sh) is a local inference engine that is used from
@@ -34,12 +34,14 @@ class ClaudeSafe < Formula
       Usage: $(basename "$0")  [options] [-- claude-args...]
              vibe-safe        [options] [-- vibe-args...]
              codex-safe       [options] [-- codex-args...]
-             ds4-safe         [options] [-- ds4-args...]
+             pi-safe          [options] [-- pi-args...]
+             ds4-safe        [options] [-- ds4-args...]
              ds4-agent-safe   [options] [-- ds4-agent-args...]
 
       WHAT CLAUDE-SAFE DOES
-        Runs Claude Code (or Vibe for Mistral Code, Codex for OpenAI, or DS4 /
-        DS4-agent for local inference) inside an agent-safehouse sandbox.
+        Runs Claude Code (or Vibe for Mistral Code, Codex for OpenAI, Pi
+        (pi-coding-agent), or DS4 / DS4-agent for local inference) inside an
+        agent-safehouse sandbox.
         By default, the agent can ONLY read/write the current directory.
 
       DEFAULT RESTRICTIONS (Sandstorm policy)
@@ -66,7 +68,8 @@ class ClaudeSafe < Formula
         --enable=flutter    Flutter/Dart toolchain + .git access
         --enable=mistral    Vibe config (~/.vibe) — auto-enabled by vibe-safe
         --enable=codex      Codex config (~/.codex) — auto-enabled by codex-safe
-        --enable=vault      Re-allow .vault file access
+        --enable=pi         Pi config (~/.pi) — auto-enabled by pi-safe
+        --enable=vault     Re-allow .vault file access
         --enable=localhost  Re-allow ALL localhost ports (= --allow-localhost)
         --enable=sdd        SDD decision-graph skill — required for the /sdd skill.
                             Re-allows localhost binding (Claude Code's own nested
@@ -167,6 +170,7 @@ class ClaudeSafe < Formula
       MORE INFO
         safehouse -h          Full safehouse documentation
         claude-unsafe -h      Claude without sandbox
+        pi-unsafe -h          Pi without sandbox
         ds4-unsafe -h         DS4 without sandbox
 
       EOF
@@ -193,6 +197,8 @@ class ClaudeSafe < Formula
           cmd="vibe"
         elif [[ "$arg" == "--codex" ]]; then
           cmd="codex"
+        elif [[ "$arg" == "--pi" ]]; then
+          cmd="pi"
         elif [[ "$arg" == "--ds4" ]]; then
           cmd="ds4"
         elif [[ "$arg" == "--ds4-agent" ]]; then
@@ -226,6 +232,11 @@ class ClaudeSafe < Formula
         exit 1
       fi
 
+      if [[ "$cmd" == "pi" ]] && ! command -v pi &>/dev/null; then
+        echo "Error: pi (pi-coding-agent) is not installed. Run: brew install pi-coding-agent" >&2
+        exit 1
+      fi
+
       # DS4 is run from its checkout by absolute path — it is not on PATH.
       ds4_mode=false
       if [[ "$cmd" == "ds4" || "$cmd" == "ds4-agent" ]]; then
@@ -245,6 +256,8 @@ class ClaudeSafe < Formula
         set -- "--enable=mistral" "$@"
       elif [[ "$cmd" == "codex" ]]; then
         set -- "--enable=codex" "$@"
+      elif [[ "$cmd" == "pi" ]]; then
+        set -- "--enable=pi" "$@"
       fi
 
       # Expand a comma-separated enable value.
@@ -748,6 +761,13 @@ class ClaudeSafe < Formula
 
     bin.install "codex-safe"
 
+    (buildpath/"pi-safe").write <<~EOS
+      #!/bin/bash
+      exec "#{bin}/claude-safe" --pi "$@"
+    EOS
+
+    bin.install "pi-safe"
+
     (buildpath/"ds4-safe").write <<~EOS
       #!/bin/bash
       exec "#{bin}/claude-safe" --ds4 "$@"
@@ -817,6 +837,24 @@ class ClaudeSafe < Formula
           "$_codex_original" "$@"
         else
           command codex "$@"
+        fi
+      }
+
+      # Save original pi (pi-coding-agent) path before overriding
+      if command -v pi &>/dev/null; then
+        _pi_original="$(command -v pi)"
+      fi
+
+      pi() {
+        echo "⚠️  Use 'pi-safe' for sandboxed Pi (recommended) or 'pi-unsafe' for unrestricted access." >&2
+        return 1
+      }
+
+      pi-unsafe() {
+        if [[ -n "$_pi_original" ]]; then
+          "$_pi_original" "$@"
+        else
+          command pi "$@"
         fi
       }
 
@@ -1177,6 +1215,28 @@ class ClaudeSafe < Formula
       )
     EOS
 
+    (buildpath/"profiles/pi.sb").write <<~EOS
+      ;; Custom sandbox profile: pi
+      ;;
+      ;; Re-enables access to things blocked by safehouse defaults:
+      ;;   - $HOME/.pi (read + write)
+      ;;       ~/.pi/agent holds auth.json, settings.json, models.json,
+      ;;       sessions/, themes/, prompts/, tools/ (pi-coding-agent state)
+      ;;   - $HOME/.agents/skills (read)
+      ;;       user-level skills pi discovers on startup
+      ;;
+      ;; Activated automatically when using --pi / pi-safe
+
+      (version 1)
+
+      (allow file-read* file-write*
+        (home-subpath "/.pi")
+      )
+      (allow file-read*
+        (home-subpath "/.agents/skills")
+      )
+    EOS
+
     (buildpath/"profiles/network-isolation.sb").write <<~EOS
       ;; Network isolation profile
       ;;
@@ -1357,6 +1417,7 @@ class ClaudeSafe < Formula
         'flutter:Flutter/Dart toolchain + .git access'
         'mistral:Vibe config (~/.vibe)'
         'codex:Codex config (~/.codex)'
+        'pi:Pi config (~/.pi)'
         'vault:Re-allow vault file access'
         'localhost:Re-allow ALL localhost ports'
         'sdd:SDD decision-graph skill (localhost proxy + .git) — needed for /sdd'
@@ -1418,6 +1479,7 @@ class ClaudeSafe < Formula
         '--explain[Print effective grants summary]' \\
         '--stdout[Print policy text to stdout]' \\
         '--mistral[Use Vibe/Mistral instead of Claude]' \\
+        '--pi[Use pi-coding-agent instead of Claude]' \\
         '--ds4[Use DS4 chat instead of Claude]' \\
         '--ds4-agent[Use the DS4 agent instead of Claude]' \\
         '--show-deny[Print the generated .claude-safe-deny profile]' \\
@@ -1441,6 +1503,14 @@ class ClaudeSafe < Formula
     ZSH
 
     zsh_completion.install "_vibe-safe"
+
+    # Zsh completion for pi-safe (delegates to claude-safe)
+    (buildpath/"_pi-safe").write <<~ZSH
+      #compdef pi-safe
+      _claude-safe "$@"
+    ZSH
+
+    zsh_completion.install "_pi-safe"
 
     # Zsh completion for ds4-safe / ds4-agent-safe (delegate to claude-safe)
     (buildpath/"_ds4-safe").write <<~ZSH
@@ -1471,6 +1541,7 @@ class ClaudeSafe < Formula
       Prerequisites:
         Claude Code:  brew install --cask claude-code
         Vibe/Mistral: brew install mistral-vibe (optional)
+        Pi:           brew install pi-coding-agent (optional)
         DS4:          see https://dwarfstar.sh (optional, clone + make)
 
       Available commands:
@@ -1484,6 +1555,9 @@ class ClaudeSafe < Formula
         codex            → shows a warning (use codex-safe instead)
         codex-safe       → runs Codex inside agent-safehouse sandbox
         codex-unsafe     → runs Codex without sandboxing
+        pi               → shows a warning (use pi-safe instead)
+        pi-safe          → runs Pi (pi-coding-agent) inside agent-safehouse sandbox
+        pi-unsafe        → runs Pi without sandboxing
         ds4              → shows a warning (use ds4-safe instead)
         ds4-safe         → runs DS4 chat inside agent-safehouse sandbox
         ds4-unsafe       → runs DS4 chat without sandboxing
@@ -1515,6 +1589,8 @@ class ClaudeSafe < Formula
     assert_predicate bin/"claude-safe-intellij", :executable?
     assert_predicate share/"profiles/intellij.sb", :exist?
     assert_predicate bin/"ds4-agent-safe", :executable?
+    assert_predicate bin/"pi-safe", :executable?
+    assert_predicate share/"profiles/pi.sb", :exist?
     # DS4 is optional — without a checkout, ds4-safe must fail with a clear hint.
     output = shell_output("DS4_HOME=#{testpath}/nonexistent #{bin}/ds4-safe 2>&1", 1)
     assert_match "DS4 executable not found", output
