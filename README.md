@@ -42,6 +42,8 @@ brew update && brew upgrade sandstorm/tap/claude-safe claude-code@latest eugene1
 
 `claude-safe` blocks several sensitive paths by default (`.env`, `.git`, `.vault`, `~/.kube`, `.ssh`, `.aws`, `secrets/`, `credentials/`, etc.). Some of these can be re-enabled per-run via `--enable=NAME` (comma-separated for multiple). Flags marked "NOT re-enableable" in `claude-safe -h` cannot be lifted this way.
 
+The Go module cache `~/go/pkg/mod` is always readable, because public packages such as `grpc/credentials` would otherwise trip the name rules. Writes there keep the default restrictions; `.claude-safe-deny` still applies.
+
 Custom profiles (claude-safe specific):
 
 | Flag | Effect |
