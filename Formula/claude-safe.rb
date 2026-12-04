@@ -61,6 +61,7 @@ class ClaudeSafe < Formula
         bw / rbw          blocked (exec+read)    Bitwarden CLIs
         .claude-safe-deny blocked (read+write+exec) your own deny list, see below
         localhost         blocked (network)       re-enable: --allow-localhost[=PORTS]
+        ~/go/pkg/mod      readable (read)        Go module cache, name rules above do not apply
 
       CUSTOM PROFILES (claude-safe specific)
         --enable=env        Re-allow .env file access
@@ -1113,6 +1114,22 @@ class ClaudeSafe < Formula
 
       (allow file-read*
         (home-subpath "/Library/Containers/cc.ffitch.shottr/Data/tmp/cc.ffitch.shottr")
+      )
+
+      ;; ---------------------------------------------------------------------------
+      ;; allow Go module cache — reads only
+      ;;
+      ;; ~/go/pkg/mod holds public, read-only library source. The guards above deny
+      ;; by name (credentials/, secrets/, *.key, .env, ...) and hit packages such
+      ;; as google.golang.org/grpc/credentials, which breaks go build/vet/test.
+      ;;
+      ;; Placed AFTER all guard denies on purpose (SBPL is last-match-wins), so
+      ;; the whole cache is readable. Writes keep the guard denies. Profiles
+      ;; appended later (--enable, .claude-safe-deny) still win.
+      ;; ---------------------------------------------------------------------------
+
+      (allow file-read*
+        (home-subpath "/go/pkg/mod")
       )
     EOS
 
