@@ -6,7 +6,7 @@ class ClaudeSafe < Formula
   homepage "https://github.com/sandstorm/homebrew-tap"
   url "https://github.com/sandstorm/homebrew-tap-placeholder/archive/refs/tags/1.0.0.tar.gz"
   sha256 "bedbe2717586bed363eef050a021b6c5de168ce9228a5ec3529274996d882a95"
-  version "2.18.1"
+  version "2.19.0"
 
   depends_on :macos
   depends_on "eugene1g/safehouse/agent-safehouse"
@@ -18,7 +18,7 @@ class ClaudeSafe < Formula
       # Custom profiles installed alongside this script.
       # Names listed here are mapped to --append-profile=PROFILES_DIR/NAME.sb
       # Everything else is passed through to safehouse as --enable=NAME.
-      CUSTOM_PROFILES=(env git flutter mistral codex pi vault)
+      CUSTOM_PROFILES=(env git flutter mistral codex pi opencode vault)
       PROFILES_DIR="#{share}/profiles"
 
       # DS4 (https://dwarfstar.sh) is a local inference engine that is used from
@@ -35,13 +35,14 @@ class ClaudeSafe < Formula
              vibe-safe        [options] [-- vibe-args...]
              codex-safe       [options] [-- codex-args...]
              pi-safe          [options] [-- pi-args...]
+             opencode-safe    [options] [-- opencode-args...]
              ds4-safe        [options] [-- ds4-args...]
              ds4-agent-safe   [options] [-- ds4-agent-args...]
 
       WHAT CLAUDE-SAFE DOES
         Runs Claude Code (or Vibe for Mistral Code, Codex for OpenAI, Pi
-        (pi-coding-agent), or DS4 / DS4-agent for local inference) inside an
-        agent-safehouse sandbox.
+        (pi-coding-agent), OpenCode, or DS4 / DS4-agent for local inference)
+        inside an agent-safehouse sandbox.
         By default, the agent can ONLY read/write the current directory.
 
       DEFAULT RESTRICTIONS (Sandstorm policy)
@@ -70,6 +71,11 @@ class ClaudeSafe < Formula
         --enable=mistral    Vibe config (~/.vibe) — auto-enabled by vibe-safe
         --enable=codex      Codex config (~/.codex) — auto-enabled by codex-safe
         --enable=pi         Pi config (~/.pi) — auto-enabled by pi-safe
+        --enable=opencode   OpenCode config (~/.config/opencode,
+                            ~/.local/share/opencode, ~/.cache/opencode)
+                            — auto-enabled by opencode-safe. File access only;
+                            the localhost + private-server setup below comes
+                            from opencode-safe (--opencode), not from this flag.
         --enable=vault     Re-allow .vault file access
         --enable=localhost  Re-allow ALL localhost ports (= --allow-localhost)
         --enable=sdd        SDD decision-graph skill — required for the /sdd skill.
@@ -153,6 +159,21 @@ class ClaudeSafe < Formula
         \\$DS4_CACHE and ~/.ds4_history / ~/.ds4_agent_history read+write.
         Everything else stays under the normal claude-safe restrictions.
 
+      OPENCODE
+        opencode-safe always opens ALL localhost ports: OpenCode's TUI talks to
+        its background server on a random loopback port (SBPL has no port
+        ranges — same tradeoff as --enable=sandbox).
+
+        OpenCode v2 reuses any running background server it finds in its state
+        dir. opencode-safe therefore gives every sandbox its own server: state
+        lives in ~/.local/state/opencode-safe/<key>, pty sockets in
+        /tmp/ocsafe-<uid>/<key>. <key> hashes the workdir and the effective
+        sandbox policy (flags, profiles, deny lists), so the same project with
+        the same flags reuses its server and anything else starts a new one.
+        The host's ~/.local/state/opencode (other servers' URL + password) and
+        /tmp/opencode-pty-<uid> are denied inside the sandbox.
+        Recent model / prompt history are therefore per project, not global.
+
       EXAMPLES
         claude-safe                           Basic sandboxed Claude
         claude-safe --enable=docker           Allow Docker commands
@@ -172,6 +193,7 @@ class ClaudeSafe < Formula
         safehouse -h          Full safehouse documentation
         claude-unsafe -h      Claude without sandbox
         pi-unsafe -h          Pi without sandbox
+        opencode-unsafe -h    OpenCode without sandbox
         ds4-unsafe -h         DS4 without sandbox
 
       EOF
@@ -183,7 +205,8 @@ class ClaudeSafe < Formula
         esac
       done
 
-      # Detect --mistral, --codex, --ds4, --ds4-agent and --allow-localhost flags,
+      # Detect --mistral, --codex, --pi, --opencode, --ds4, --ds4-agent and
+      # --allow-localhost flags,
       # strip them from the arg list
       cmd="claude"
       allow_localhost_ports=""
@@ -200,6 +223,8 @@ class ClaudeSafe < Formula
           cmd="codex"
         elif [[ "$arg" == "--pi" ]]; then
           cmd="pi"
+        elif [[ "$arg" == "--opencode" ]]; then
+          cmd="opencode"
         elif [[ "$arg" == "--ds4" ]]; then
           cmd="ds4"
         elif [[ "$arg" == "--ds4-agent" ]]; then
@@ -238,6 +263,11 @@ class ClaudeSafe < Formula
         exit 1
       fi
 
+      if [[ "$cmd" == "opencode" ]] && ! command -v opencode &>/dev/null; then
+        echo "Error: opencode (OpenCode) is not installed. Run: brew install opencode" >&2
+        exit 1
+      fi
+
       # DS4 is run from its checkout by absolute path — it is not on PATH.
       ds4_mode=false
       if [[ "$cmd" == "ds4" || "$cmd" == "ds4-agent" ]]; then
@@ -259,6 +289,22 @@ class ClaudeSafe < Formula
         set -- "--enable=codex" "$@"
       elif [[ "$cmd" == "pi" ]]; then
         set -- "--enable=pi" "$@"
+      elif [[ "$cmd" == "opencode" ]]; then
+        set -- "--enable=opencode" "$@"
+      fi
+
+      # OpenCode's TUI talks to its own server over HTTP on a random loopback
+      # port (http://127.0.0.1:<ephemeral>, registered in
+      # $XDG_STATE_HOME/opencode/service.json). SBPL cannot whitelist a random
+      # port, so OpenCode needs ALL of localhost — the same tradeoff as
+      # --enable=sandbox for Claude Code's own sandbox. The localhost allows
+      # are generated below (after network-isolation.sb, so they win).
+      # The private per-sandbox server setup is further down (see "OpenCode:
+      # private background server").
+      opencode_mode=false
+      if [[ "$cmd" == "opencode" ]]; then
+        opencode_mode=true
+        allow_localhost_all=true
       fi
 
       # Expand a comma-separated enable value.
@@ -615,6 +661,8 @@ class ClaudeSafe < Formula
 
       _deny_files=()
       _deny_rules=()
+      # Filled below; appended at the very end (after the OpenCode profile).
+      _deny_profile_args=()
 
       _deny_fail() {
         echo "claude-safe: $1" >&2
@@ -718,8 +766,8 @@ class ClaudeSafe < Formula
           done
         } > "$_denyprofile"
 
-        # Appended last → nothing can re-allow these paths.
-        safehouse_args+=("--append-profile=$_denyprofile")
+        # Appended last (see end of script) → nothing can re-allow these paths.
+        _deny_profile_args=("--append-profile=$_denyprofile")
 
         echo "🚫 claude-safe: ${#_deny_rules[@]} deny rule(s) from ${_deny_files[*]}" >&2
         if [[ "$show_deny" == true ]]; then
@@ -728,6 +776,118 @@ class ClaudeSafe < Formula
           echo "------------------------------" >&2
         fi
       fi
+
+      # ---------------------------------------------------------------------------
+      # OpenCode: private background server per sandbox policy
+      #
+      # OpenCode v2 runs a detached background server and registers it in
+      # $XDG_STATE_HOME/opencode/service.json (URL + password). A client that
+      # finds a ready server of the same version REUSES it instead of starting
+      # its own. With one shared registry that means:
+      #   - opencode-safe attaches to an UNSANDBOXED server started by
+      #     opencode-unsafe → every tool call runs outside the sandbox, silently;
+      #   - opencode-safe in project B reuses the server sandboxed for project A
+      #     (wrong workdir, wrong --enable flags);
+      #   - opencode-unsafe ends up on a sandboxed server.
+      # The agent could also read service.json itself and drive any other
+      # server's API over the (fully open) loopback.
+      #
+      # So every sandbox policy gets its own server:
+      #   XDG_STATE_HOME          ~/.local/state/opencode-safe/<key>
+      #                           (→ own service.json + pty runtime dir)
+      #   OPENCODE_PTY_SOCKET_DIR /tmp/ocsafe-<uid>/<key>
+      #                           (short: unix socket paths max. 104 bytes)
+      # <key> hashes the workdir and every policy input — args and the CONTENT
+      # of each profile (temp profiles have random names, deny lists change) —
+      # so the same project with the same flags reuses its own server and any
+      # other combination gets a fresh one.
+      #
+      # Inside the sandbox the host's OpenCode state dir, the other
+      # opencode-safe state dirs and the host's /tmp/opencode-pty-<uid> are
+      # denied; unix sockets are allowed only in this sandbox's socket dir.
+      # ---------------------------------------------------------------------------
+      if [[ "$opencode_mode" == true ]]; then
+        _oc_uid="$(id -u)"
+        _oc_host_state="${XDG_STATE_HOME:-$HOME/.local/state}/opencode"
+        _oc_safe_root="$HOME/.local/state/opencode-safe"
+
+        _oc_key="$(
+          {
+            printf 'claude-safe=%s\\0' "#{version}"
+            printf 'pwd=%s\\0' "$PWD"
+            for _oc_arg in "${safehouse_args[@]}" "${_deny_profile_args[@]}"; do
+              if [[ "$_oc_arg" == --append-profile=* && -f "${_oc_arg#--append-profile=}" ]]; then
+                printf 'profile\\0'
+                cat "${_oc_arg#--append-profile=}"
+                printf '\\0'
+              else
+                printf 'arg=%s\\0' "$_oc_arg"
+              fi
+            done
+          } | shasum -a 256 | cut -c1-12
+        )"
+        if [[ ! "$_oc_key" =~ ^[0-9a-f]{12}$ ]]; then
+          echo "claude-safe: could not derive the OpenCode server key" >&2
+          exit 1
+        fi
+
+        _oc_state_home="${_oc_safe_root}/${_oc_key}"
+        _oc_sock_parent="/tmp/ocsafe-${_oc_uid}"
+        _oc_sock_dir="${_oc_sock_parent}/${_oc_key}"
+
+        mkdir -p "${_oc_state_home}/opencode" "$_oc_sock_dir" || exit 1
+        # /tmp is shared between users: refuse a socket dir someone else
+        # created (or swapped for a symlink).
+        for _oc_dir in "$_oc_sock_parent" "$_oc_sock_dir"; do
+          if [[ -L "$_oc_dir" || ! -O "$_oc_dir" ]]; then
+            echo "claude-safe: $_oc_dir is not a directory owned by you — refusing to use it" >&2
+            exit 1
+          fi
+        done
+        chmod 700 "$_oc_safe_root" "$_oc_state_home" "$_oc_sock_parent" "$_oc_sock_dir" || exit 1
+
+        export XDG_STATE_HOME="$_oc_state_home"
+        export OPENCODE_PTY_SOCKET_DIR="$_oc_sock_dir"
+        # XDG_STATE_HOME is on safehouse's default env allowlist,
+        # OPENCODE_PTY_SOCKET_DIR is not. (--env already passes everything and
+        # cannot be combined with --env-pass.)
+        if [[ "$pass_full_env" != true ]]; then
+          safehouse_args+=("--env-pass=OPENCODE_PTY_SOCKET_DIR")
+        fi
+
+        _ocprofile=$(_mktemp_profile opencode)
+        {
+          echo '(version 1)'
+          echo ";; Generated by claude-safe: private OpenCode server ${_oc_key}"
+          echo ''
+          echo ';; Other opencode-safe servers (other projects / policies): off limits.'
+          echo "(deny file-read* file-write* (subpath \\"$(_deny_escape_sb "$_oc_safe_root")\\"))"
+          echo ';; ... except the state of this sandbox (last match wins).'
+          echo "(allow file-read* file-write* (subpath \\"$(_deny_escape_sb "$_oc_state_home")\\"))"
+          echo ''
+          echo ';; Host OpenCode state: service.json holds URL + password of the host'
+          echo ';; server (possibly unsandboxed). Never readable from inside.'
+          echo "(deny file-read* file-write* (subpath \\"$(_deny_escape_sb "$_oc_host_state")\\"))"
+          echo ';; Host pty runtime of other OpenCode servers.'
+          echo "(deny file-read* file-write*"
+          echo "  (subpath \\"/tmp/opencode-pty-${_oc_uid}\\")"
+          echo "  (subpath \\"/private/tmp/opencode-pty-${_oc_uid}\\"))"
+          echo ''
+          echo ';; opencode-pty: server <-> pty helper over unix sockets, ONLY in this'
+          echo ';; sandbox socket dir. Seatbelt treats unix-socket bind/connect as'
+          echo ';; network ops, so file access to /tmp alone is not enough.'
+          echo "(allow network-bind network-inbound"
+          echo "  (local unix-socket (path-regex #\\"^(/private)?${_oc_sock_dir}/[^/]+\\$\\")))"
+          echo "(allow network-outbound"
+          echo "  (remote unix-socket (path-regex #\\"^(/private)?${_oc_sock_dir}/[^/]+\\$\\")))"
+        } > "$_ocprofile"
+        safehouse_args+=("--append-profile=$_ocprofile")
+
+        echo "🔒 opencode-safe: private OpenCode server ${_oc_key} (state: ${_oc_state_home})" >&2
+      fi
+
+      # Deny lists go LAST, after every other profile → nothing re-allows them.
+      safehouse_args+=("${_deny_profile_args[@]}")
 
       exec env SAFEHOUSE_WORKDIR=. safehouse \
         --append-profile="#{share}/sandstorm-additional-claude-safe-guards.sb" \
@@ -768,6 +928,13 @@ class ClaudeSafe < Formula
     EOS
 
     bin.install "pi-safe"
+
+    (buildpath/"opencode-safe").write <<~EOS
+      #!/bin/bash
+      exec "#{bin}/claude-safe" --opencode "$@"
+    EOS
+
+    bin.install "opencode-safe"
 
     (buildpath/"ds4-safe").write <<~EOS
       #!/bin/bash
@@ -856,6 +1023,24 @@ class ClaudeSafe < Formula
           "$_pi_original" "$@"
         else
           command pi "$@"
+        fi
+      }
+
+      # Save original opencode (OpenCode) path before overriding
+      if command -v opencode &>/dev/null; then
+        _opencode_original="$(command -v opencode)"
+      fi
+
+      opencode() {
+        echo "⚠️  Use 'opencode-safe' for sandboxed OpenCode (recommended) or 'opencode-unsafe' for unrestricted access." >&2
+        return 1
+      }
+
+      opencode-unsafe() {
+        if [[ -n "$_opencode_original" ]]; then
+          "$_opencode_original" "$@"
+        else
+          command opencode "$@"
         fi
       }
 
@@ -1254,6 +1439,50 @@ class ClaudeSafe < Formula
       )
     EOS
 
+    (buildpath/"profiles/opencode.sb").write <<~EOS
+      ;; Custom sandbox profile: opencode
+      ;;
+      ;; Re-enables access to things blocked by safehouse defaults:
+      ;;   - $HOME/.config/opencode (read + write)
+      ;;       opencode.json, cli.json, plugins/, commands/, agents/ …
+      ;;   - $HOME/.local/share/opencode (read + write)
+      ;;       opencode.db holds sessions AND auth — since v2 credentials are
+      ;;       stored in the database, there is no separate auth.json
+      ;;   - $HOME/.cache/opencode (read + write)
+      ;;       downloaded helpers (opencode-pty) and LSP/formatter binaries
+      ;;   - $HOME/.opencode, $HOME/.opencode.json (read + write)
+      ;;       legacy pre-XDG locations
+      ;;
+      ;; NOT granted here: OpenCode's state dir ($XDG_STATE_HOME/opencode).
+      ;; It holds service.json, the registry of the running background server
+      ;; (URL + password). opencode-safe points XDG_STATE_HOME at a private
+      ;; per-sandbox dir and denies the host one — see "OpenCode: private
+      ;; background server" in claude-safe.
+      ;;
+      ;; NOTE: this profile does NOT open localhost. OpenCode's TUI talks to
+      ;; its own server over a random loopback port; opencode-safe opens ALL
+      ;; of localhost for that (opencode_mode in the wrapper script, which
+      ;; feeds the existing --allow-localhost machinery) — the same tradeoff
+      ;; as --enable=sandbox for Claude Code's /sandbox.
+      ;;
+      ;; NOTE: assumes the default $HOME-based XDG locations. XDG_CONFIG_HOME
+      ;; / XDG_DATA_HOME / XDG_CACHE_HOME overrides are not covered.
+      ;;
+      ;; Activated automatically when using --opencode / opencode-safe
+
+      (version 1)
+
+      (allow file-read* file-write*
+        (home-subpath "/.config/opencode")
+        (home-subpath "/.local/share/opencode")
+        (home-subpath "/.cache/opencode")
+        (home-subpath "/.opencode")
+      )
+      (allow file-read* file-write*
+        (home-literal "/.opencode.json")
+      )
+    EOS
+
     (buildpath/"profiles/network-isolation.sb").write <<~EOS
       ;; Network isolation profile
       ;;
@@ -1435,6 +1664,7 @@ class ClaudeSafe < Formula
         'mistral:Vibe config (~/.vibe)'
         'codex:Codex config (~/.codex)'
         'pi:Pi config (~/.pi)'
+        'opencode:OpenCode config (~/.config, share, cache) — auto-enabled by opencode-safe'
         'vault:Re-allow vault file access'
         'localhost:Re-allow ALL localhost ports'
         'sdd:SDD decision-graph skill (localhost proxy + .git) — needed for /sdd'
@@ -1497,6 +1727,7 @@ class ClaudeSafe < Formula
         '--stdout[Print policy text to stdout]' \\
         '--mistral[Use Vibe/Mistral instead of Claude]' \\
         '--pi[Use pi-coding-agent instead of Claude]' \\
+        '--opencode[Use OpenCode instead of Claude]' \\
         '--ds4[Use DS4 chat instead of Claude]' \\
         '--ds4-agent[Use the DS4 agent instead of Claude]' \\
         '--show-deny[Print the generated .claude-safe-deny profile]' \\
@@ -1529,6 +1760,14 @@ class ClaudeSafe < Formula
 
     zsh_completion.install "_pi-safe"
 
+    # Zsh completion for opencode-safe (delegates to claude-safe)
+    (buildpath/"_opencode-safe").write <<~ZSH
+      #compdef opencode-safe
+      _claude-safe "$@"
+    ZSH
+
+    zsh_completion.install "_opencode-safe"
+
     # Zsh completion for ds4-safe / ds4-agent-safe (delegate to claude-safe)
     (buildpath/"_ds4-safe").write <<~ZSH
       #compdef ds4-safe
@@ -1559,6 +1798,7 @@ class ClaudeSafe < Formula
         Claude Code:  brew install --cask claude-code
         Vibe/Mistral: brew install mistral-vibe (optional)
         Pi:           brew install pi-coding-agent (optional)
+        OpenCode:     brew install opencode (optional)
         DS4:          see https://dwarfstar.sh (optional, clone + make)
 
       Available commands:
@@ -1575,6 +1815,9 @@ class ClaudeSafe < Formula
         pi               → shows a warning (use pi-safe instead)
         pi-safe          → runs Pi (pi-coding-agent) inside agent-safehouse sandbox
         pi-unsafe        → runs Pi without sandboxing
+        opencode         → shows a warning (use opencode-safe instead)
+        opencode-safe    → runs OpenCode inside agent-safehouse sandbox
+        opencode-unsafe  → runs OpenCode without sandboxing
         ds4              → shows a warning (use ds4-safe instead)
         ds4-safe         → runs DS4 chat inside agent-safehouse sandbox
         ds4-unsafe       → runs DS4 chat without sandboxing
@@ -1608,6 +1851,8 @@ class ClaudeSafe < Formula
     assert_predicate bin/"ds4-agent-safe", :executable?
     assert_predicate bin/"pi-safe", :executable?
     assert_predicate share/"profiles/pi.sb", :exist?
+    assert_predicate bin/"opencode-safe", :executable?
+    assert_predicate share/"profiles/opencode.sb", :exist?
     # DS4 is optional — without a checkout, ds4-safe must fail with a clear hint.
     output = shell_output("DS4_HOME=#{testpath}/nonexistent #{bin}/ds4-safe 2>&1", 1)
     assert_match "DS4 executable not found", output
