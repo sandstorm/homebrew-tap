@@ -54,7 +54,7 @@ Custom profiles (claude-safe specific):
 | `--enable=mistral` | Vibe config (`~/.vibe`) — auto-enabled by `vibe-safe` |
 | `--enable=codex` | Codex config (`~/.codex`) — auto-enabled by `codex-safe` |
 | `--enable=pi` | Pi config (`~/.pi`, read-only `~/.agents/skills`) — auto-enabled by `pi-safe` |
-| `--enable=opencode` | OpenCode config (`~/.config/opencode`, `~/.local/share/opencode`, `~/.cache/opencode`) — auto-enabled by `opencode-safe`. File access only; the localhost and private-server setup comes from `opencode-safe` itself, see [Other agents](#other-agents) |
+| `--enable=opencode` | OpenCode config (`~/.config/opencode`, `~/.local/share/opencode`, `~/.cache/opencode`) — auto-enabled by `opencode-safe` |
 | `--enable=vault` | Re-allow `.vault` file access |
 | `--enable=localhost` | Re-allow **all** localhost ports (synonym for bare `--allow-localhost`) |
 | `--enable=sdd` | SDD decision-graph skill (required for the `/sdd` skill). Re-allows localhost binding (Claude Code's own nested sandbox proxy needs it) + `.git` access |
@@ -142,17 +142,12 @@ The same sandbox wraps other coding agents. Each has a `-safe` command, an `-uns
 
 All `claude-safe` options work the same, e.g. `pi-safe --enable=git -- --continue`. Pi packages/extensions (`pi install npm:…`) write to the global npm prefix, which the sandbox blocks — install them with `pi-unsafe`.
 
-OpenCode's TUI and its server communicate over a random loopback port, which SBPL cannot whitelist selectively — so `opencode-safe` always opens **all** localhost ports (the same tradeoff `--enable=sandbox` makes for Claude Code's own sandbox) and prints the matching warning on every run.
+OpenCode specifics:
 
-OpenCode v2 runs a detached background server and reuses any running one it finds in `$XDG_STATE_HOME/opencode/service.json`. Shared, that would let `opencode-safe` silently attach to an unsandboxed server started by `opencode-unsafe`, or to one sandboxed for another project. `opencode-safe` therefore gives every sandbox its own server:
-
-- state in `~/.local/state/opencode-safe/<key>` (via `XDG_STATE_HOME`), pty sockets in `/tmp/ocsafe-<uid>/<key>` (via `OPENCODE_PTY_SOCKET_DIR`);
-- `<key>` hashes the workdir and the effective sandbox policy (flags, profiles, deny lists): same project + same flags reuses its server, anything else starts a new one;
-- the host's `~/.local/state/opencode` (other servers' URL + password), other `opencode-safe` state dirs and `/tmp/opencode-pty-<uid>` are denied inside the sandbox.
-
-Side effect: recently used model and prompt history are per project/policy instead of global. Config, auth and sessions (`~/.config/opencode`, `~/.local/share/opencode`) stay shared. Stale state dirs under `~/.local/state/opencode-safe/` can be deleted.
-
-Don't configure a fixed server password in the OpenCode config: every server, sandboxed or not, would then accept the same credential, and with localhost open any sandboxed agent could drive any of them. The default random per-server password is what keeps them apart.
+- **`--standalone`** is added (unless you pass `--standalone` or `--server`): a private server inside the sandbox instead of OpenCode's shared background service, which every client — sandboxed or not — would otherwise attach to.
+- **All localhost ports are open**: TUI and server talk over a random loopback port, and SBPL has no port ranges (same tradeoff as `--enable=sandbox`).
+- **Private state per project + sandbox policy**: `~/.local/state/opencode-safe/<key>` and pty sockets in `/tmp/ocsafe-<uid>/<key>`; the host's `~/.local/state/opencode`, other keys and `/tmp/opencode-pty-<uid>` are denied. Recent model and prompt history are therefore per project; config, auth and sessions stay shared. Keys unused for 30 days are pruned automatically.
+- Don't set a fixed password for OpenCode's background service: the config is readable inside the sandbox, and with localhost open the agent could use it to drive the unsandboxed service.
 
 ### DS4 (dwarfstar.sh)
 

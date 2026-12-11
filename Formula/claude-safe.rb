@@ -73,9 +73,7 @@ class ClaudeSafe < Formula
         --enable=pi         Pi config (~/.pi) — auto-enabled by pi-safe
         --enable=opencode   OpenCode config (~/.config/opencode,
                             ~/.local/share/opencode, ~/.cache/opencode)
-                            — auto-enabled by opencode-safe. File access only;
-                            the localhost + private-server setup below comes
-                            from opencode-safe (--opencode), not from this flag.
+                            — auto-enabled by opencode-safe
         --enable=vault     Re-allow .vault file access
         --enable=localhost  Re-allow ALL localhost ports (= --allow-localhost)
         --enable=sdd        SDD decision-graph skill — required for the /sdd skill.
@@ -160,19 +158,13 @@ class ClaudeSafe < Formula
         Everything else stays under the normal claude-safe restrictions.
 
       OPENCODE
-        opencode-safe always opens ALL localhost ports: OpenCode's TUI talks to
-        its background server on a random loopback port (SBPL has no port
-        ranges — same tradeoff as --enable=sandbox).
-
-        OpenCode v2 reuses any running background server it finds in its state
-        dir. opencode-safe therefore gives every sandbox its own server: state
-        lives in ~/.local/state/opencode-safe/<key>, pty sockets in
-        /tmp/ocsafe-<uid>/<key>. <key> hashes the workdir and the effective
-        sandbox policy (flags, profiles, deny lists), so the same project with
-        the same flags reuses its server and anything else starts a new one.
-        The host's ~/.local/state/opencode (other servers' URL + password) and
-        /tmp/opencode-pty-<uid> are denied inside the sandbox.
-        Recent model / prompt history are therefore per project, not global.
+        opencode-safe runs OpenCode with --standalone (private server inside
+        the sandbox instead of the shared background service; skipped if you
+        pass --standalone or --server) and opens ALL localhost ports (TUI and
+        server talk over a random loopback port).
+        State + pty sockets are private per project and sandbox policy
+        (~/.local/state/opencode-safe/<key>, /tmp/ocsafe-<uid>/<key>), so
+        recent model / prompt history are per project, not global.
 
       EXAMPLES
         claude-safe                           Basic sandboxed Claude
@@ -291,19 +283,7 @@ class ClaudeSafe < Formula
         set -- "--enable=pi" "$@"
       elif [[ "$cmd" == "opencode" ]]; then
         set -- "--enable=opencode" "$@"
-      fi
-
-      # OpenCode's TUI talks to its own server over HTTP on a random loopback
-      # port (http://127.0.0.1:<ephemeral>, registered in
-      # $XDG_STATE_HOME/opencode/service.json). SBPL cannot whitelist a random
-      # port, so OpenCode needs ALL of localhost — the same tradeoff as
-      # --enable=sandbox for Claude Code's own sandbox. The localhost allows
-      # are generated below (after network-isolation.sb, so they win).
-      # The private per-sandbox server setup is further down (see "OpenCode:
-      # private background server").
-      opencode_mode=false
-      if [[ "$cmd" == "opencode" ]]; then
-        opencode_mode=true
+        # TUI <-> server over a random loopback port; SBPL has no port ranges.
         allow_localhost_all=true
       fi
 
@@ -778,36 +758,38 @@ class ClaudeSafe < Formula
       fi
 
       # ---------------------------------------------------------------------------
-      # OpenCode: private background server per sandbox policy
+      # OpenCode: private server + private state per sandbox policy
       #
-      # OpenCode v2 runs a detached background server and registers it in
-      # $XDG_STATE_HOME/opencode/service.json (URL + password). A client that
-      # finds a ready server of the same version REUSES it instead of starting
-      # its own. With one shared registry that means:
-      #   - opencode-safe attaches to an UNSANDBOXED server started by
-      #     opencode-unsafe → every tool call runs outside the sandbox, silently;
-      #   - opencode-safe in project B reuses the server sandboxed for project A
-      #     (wrong workdir, wrong --enable flags);
-      #   - opencode-unsafe ends up on a sandboxed server.
-      # The agent could also read service.json itself and drive any other
-      # server's API over the (fully open) loopback.
+      # 1. --standalone (added unless the user passes --standalone / --server):
+      #    by default OpenCode v2 attaches to a shared background service — fixed
+      #    port 49374, registered with URL + password in
+      #    $XDG_STATE_HOME/opencode/service.json and reused by every client,
+      #    sandboxed or not. --standalone runs a private server inside the
+      #    sandbox (random port + password) that exits with the TUI.
       #
-      # So every sandbox policy gets its own server:
-      #   XDG_STATE_HOME          ~/.local/state/opencode-safe/<key>
-      #                           (→ own service.json + pty runtime dir)
-      #   OPENCODE_PTY_SOCKET_DIR /tmp/ocsafe-<uid>/<key>
-      #                           (short: unix socket paths max. 104 bytes)
-      # <key> hashes the workdir and every policy input — args and the CONTENT
-      # of each profile (temp profiles have random names, deny lists change) —
-      # so the same project with the same flags reuses its own server and any
-      # other combination gets a fresh one.
-      #
-      # Inside the sandbox the host's OpenCode state dir, the other
-      # opencode-safe state dirs and the host's /tmp/opencode-pty-<uid> are
-      # denied; unix sockets are allowed only in this sandbox's socket dir.
+      # 2. Private state + pty sockets per sandbox policy. The opencode-pty
+      #    helper outlives servers and can be handed over to the next one, so a
+      #    helper started with broader rights must never be reachable from a
+      #    stricter sandbox:
+      #      XDG_STATE_HOME          ~/.local/state/opencode-safe/<key>
+      #      OPENCODE_PTY_SOCKET_DIR /tmp/ocsafe-<uid>/<key>  (sun_path ≤ 104 B)
+      #    <key> hashes workdir + every policy input (args and profile CONTENT).
+      #    Host OpenCode state, other <key> dirs and /tmp/opencode-pty-<uid> are
+      #    denied; unix sockets are allowed only in this socket dir.
+      #    <key> dirs unused for 30 days are pruned.
       # ---------------------------------------------------------------------------
-      if [[ "$opencode_mode" == true ]]; then
-        _oc_uid="$(id -u)"
+      if [[ "$cmd" == "opencode" ]]; then
+        _oc_server_flag=false
+        for _oc_arg in "${claude_args[@]}"; do
+          case "$_oc_arg" in
+            --standalone|--server|--server=*) _oc_server_flag=true ;;
+          esac
+        done
+        if [[ "$_oc_server_flag" == false ]]; then
+          claude_args=("--standalone" "${claude_args[@]}")
+        fi
+
+        _oc_uid="$UID"
         _oc_host_state="${XDG_STATE_HOME:-$HOME/.local/state}/opencode"
         _oc_safe_root="$HOME/.local/state/opencode-safe"
 
@@ -845,6 +827,9 @@ class ClaudeSafe < Formula
           fi
         done
         chmod 700 "$_oc_safe_root" "$_oc_state_home" "$_oc_sock_parent" "$_oc_sock_dir" || exit 1
+        # Keep this key fresh, drop keys (+ their .sb) unused for 30 days.
+        touch "$_oc_state_home"
+        find "$_oc_safe_root" -mindepth 1 -maxdepth 1 -mtime +30 -exec rm -rf {} + 2>/dev/null
 
         export XDG_STATE_HOME="$_oc_state_home"
         export OPENCODE_PTY_SOCKET_DIR="$_oc_sock_dir"
@@ -855,10 +840,13 @@ class ClaudeSafe < Formula
           safehouse_args+=("--env-pass=OPENCODE_PTY_SOCKET_DIR")
         fi
 
-        _ocprofile=$(_mktemp_profile opencode)
+        # Fixed path per key (overwritten each launch, pruned with the key) —
+        # no temp file left behind. The root is denied inside the sandbox.
+        _ocprofile="${_oc_state_home}.sb"
+        _oc_sock_rx="^(/private)?$(_deny_escape_regex "$_oc_sock_dir")/[^/]+\\$"
         {
           echo '(version 1)'
-          echo ";; Generated by claude-safe: private OpenCode server ${_oc_key}"
+          echo ";; Generated by claude-safe: private OpenCode state ${_oc_key}"
           echo ''
           echo ';; Other opencode-safe servers (other projects / policies): off limits.'
           echo "(deny file-read* file-write* (subpath \\"$(_deny_escape_sb "$_oc_safe_root")\\"))"
@@ -877,13 +865,17 @@ class ClaudeSafe < Formula
           echo ';; sandbox socket dir. Seatbelt treats unix-socket bind/connect as'
           echo ';; network ops, so file access to /tmp alone is not enough.'
           echo "(allow network-bind network-inbound"
-          echo "  (local unix-socket (path-regex #\\"^(/private)?${_oc_sock_dir}/[^/]+\\$\\")))"
+          echo "  (local unix-socket (path-regex #\\"${_oc_sock_rx}\\")))"
           echo "(allow network-outbound"
-          echo "  (remote unix-socket (path-regex #\\"^(/private)?${_oc_sock_dir}/[^/]+\\$\\")))"
+          echo "  (remote unix-socket (path-regex #\\"${_oc_sock_rx}\\")))"
         } > "$_ocprofile"
         safehouse_args+=("--append-profile=$_ocprofile")
 
-        echo "🔒 opencode-safe: private OpenCode server ${_oc_key} (state: ${_oc_state_home})" >&2
+        if [[ "$_oc_server_flag" == false ]]; then
+          echo "🔒 opencode-safe: standalone server, private state ${_oc_key} (${_oc_state_home})" >&2
+        else
+          echo "⚠️  opencode-safe: --standalone/--server given by you — not adding --standalone. Private state ${_oc_key} (${_oc_state_home})" >&2
+        fi
       fi
 
       # Deny lists go LAST, after every other profile → nothing re-allows them.
@@ -1453,17 +1445,9 @@ class ClaudeSafe < Formula
       ;;   - $HOME/.opencode, $HOME/.opencode.json (read + write)
       ;;       legacy pre-XDG locations
       ;;
-      ;; NOT granted here: OpenCode's state dir ($XDG_STATE_HOME/opencode).
-      ;; It holds service.json, the registry of the running background server
-      ;; (URL + password). opencode-safe points XDG_STATE_HOME at a private
-      ;; per-sandbox dir and denies the host one — see "OpenCode: private
-      ;; background server" in claude-safe.
-      ;;
-      ;; NOTE: this profile does NOT open localhost. OpenCode's TUI talks to
-      ;; its own server over a random loopback port; opencode-safe opens ALL
-      ;; of localhost for that (opencode_mode in the wrapper script, which
-      ;; feeds the existing --allow-localhost machinery) — the same tradeoff
-      ;; as --enable=sandbox for Claude Code's /sandbox.
+      ;; NOT here: OpenCode state (service.json, pty runtime) and localhost —
+      ;; opencode-safe sets those up per sandbox, see "OpenCode: private server
+      ;; + private state" in claude-safe.
       ;;
       ;; NOTE: assumes the default $HOME-based XDG locations. XDG_CONFIG_HOME
       ;; / XDG_DATA_HOME / XDG_CACHE_HOME overrides are not covered.
