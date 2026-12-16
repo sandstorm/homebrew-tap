@@ -6,7 +6,7 @@ class ClaudeMetrics < Formula
   homepage "https://github.com/sandstorm/homebrew-tap"
   url "https://github.com/sandstorm/homebrew-tap-placeholder/archive/refs/tags/1.0.0.tar.gz"
   sha256 "bedbe2717586bed363eef050a021b6c5de168ce9228a5ec3529274996d882a95"
-  version "0.5.0"
+  version "0.5.1"
 
   # jq and nats are intentionally not depends_on — any homebrew/core or
   # cross-tap dep forces Homebrew to clone that tap, which fails on
@@ -56,12 +56,13 @@ class ClaudeMetrics < Formula
 
         # Color a percentage by how full it is: low=green, high=red.
         # Non-numeric input falls back to 0 so we never crash a render.
+        # Args: PCT TEXT [YELLOW_FROM] [RED_FROM]
         _sl_pct() {
           _r=$(printf '%.0f' "$1" 2>/dev/null || echo 0)
           [ -n "$_r" ] || _r=0
-          if   [ "$_r" -le 40 ]; then _sl_col 32 "$2"
-          elif [ "$_r" -le 70 ]; then _sl_col 33 "$2"
-          else                        _sl_col 31 "$2"; fi
+          if   [ "$_r" -lt "${3:-41}" ]; then _sl_col 32 "$2"
+          elif [ "$_r" -lt "${4:-71}" ]; then _sl_col 33 "$2"
+          else                                _sl_col 31 "$2"; fi
         }
 
         _sl_tok() {
@@ -97,7 +98,19 @@ class ClaudeMetrics < Formula
         # Group 1: session usage
         _sl_usage=""
         _sl_add() { _sl_usage="${_sl_usage:+$_sl_usage  }$1"; }
-        [ -n "$_sl_ctx" ]      && _sl_add "ctx:$(_sl_pct "$_sl_ctx" "${_sl_ctx}%")"
+        # ctx is relative to the auto-compact window (Claude Code v2.1.336+).
+        # Users can change that window (/autocompact) and it is not in the
+        # stdin JSON, but it follows from tokens / percentage. Compaction runs
+        # ~33k tokens before its end (367k of 400k, 967k of 1M), so color by
+        # distance to that point: yellow from 82% of the way, red from 98%.
+        # => 400k window: 75/90, 1M: 79/95, 200k: 68/82.
+        _sl_ctx_color() {
+          _c=$(printf '%.0f' "$_sl_ctx" 2>/dev/null || echo 0)
+          _trig=92
+          [ "${_sl_ti:-0}" -gt 0 ] && _trig=$(( 100 - 33000 * ${_c:-0} / _sl_ti ))
+          _sl_pct "$_sl_ctx" "${_sl_ctx}%" $(( _trig * 82 / 100 )) $(( _trig * 98 / 100 ))
+        }
+        [ -n "$_sl_ctx" ]      && _sl_add "ctx:$(_sl_ctx_color)"
         [ "$_sl_total" -gt 0 ] && _sl_add "$(_sl_col 36 "tok:$(_sl_tok "$_sl_total")")"
         { [ "$_sl_la" != "0" ] || [ "$_sl_lr" != "0" ]; } && \
           _sl_add "$(_sl_col 32 "+$_sl_la")/$(_sl_col 31 "-$_sl_lr")"
