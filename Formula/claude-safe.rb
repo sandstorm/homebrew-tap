@@ -6,7 +6,7 @@ class ClaudeSafe < Formula
   homepage "https://github.com/sandstorm/homebrew-tap"
   url "https://github.com/sandstorm/homebrew-tap-placeholder/archive/refs/tags/1.0.0.tar.gz"
   sha256 "bedbe2717586bed363eef050a021b6c5de168ce9228a5ec3529274996d882a95"
-  version "2.19.1"
+  version "2.19.2"
 
   depends_on :macos
   depends_on "eugene1g/safehouse/agent-safehouse"
@@ -50,15 +50,16 @@ class ClaudeSafe < Formula
         .git folder       blocked (read+write)   re-enable: --enable=git
         .vault files      blocked (read+write)   re-enable: --enable=vault
         ~/.kube           blocked (read+write)   NOT re-enableable (too dangerous)
-        .dev.vars files   blocked (read)         NOT re-enableable
-        *.key             blocked (read)         NOT re-enableable
+        .dev.vars files   blocked (read+rename)  NOT re-enableable
+        *.key             blocked (read+rename)  NOT re-enableable
         secrets/          blocked (read+write)   NOT re-enableable
         credentials/      blocked (read+write)   NOT re-enableable
         .aws/             blocked (read+write)   NOT re-enableable
         .ssh/             blocked (read+write)   NOT re-enableable
-        .npmrc / .pypirc  blocked (read)         NOT re-enableable
-        config/database.yml, config/credentials.json
-                          blocked (read)         NOT re-enableable
+        .npmrc / .pypirc  blocked (read+rename)  NOT re-enableable
+        database.yml, credentials.json
+                          blocked (read+rename)  NOT re-enableable
+                          "rename" includes deleting: macOS cannot tell them apart
         bw / rbw          blocked (exec+read)    Bitwarden CLIs
         .claude-safe-deny blocked (read+write+exec) your own deny list, see below
         localhost         blocked (network)       re-enable: --allow-localhost[=PORTS]
@@ -1223,10 +1224,37 @@ class ClaudeSafe < Formula
       ;; ---------------------------------------------------------------------------
 
       (deny file-read*
-        (regex #"/config/database\\.yml$")
-        (regex #"/config/credentials\\.json$")
+        ;; In any folder, not only config/ — else "mv config cfg" lifts the block.
+        (regex #"/database\\.yml$")
+        (regex #"/credentials\\.json$")
         (regex #"/\\.npmrc$")
         (regex #"/\\.pypirc$")
+      )
+
+      ;; ---------------------------------------------------------------------------
+      ;; deny renaming (and deleting) files that are only read-protected above
+      ;;
+      ;; The denies match by NAME, so "mv a.key b.txt" would make the content
+      ;; readable. A rename needs file-write-unlink on the source path. Deleting
+      ;; needs the same permission, so it is blocked too — SBPL cannot separate
+      ;; the two. Do not carve out folders such as node_modules/: a key could be
+      ;; moved in there together with its parent folder and then be renamed.
+      ;;
+      ;; .git: the rule above covers its contents, not the folder itself.
+      ;; Re-allowed by --enable=git and --enable=sdd.
+      ;;
+      ;; Files whose guard already denies file-write* (.env, .vault, secrets/, …)
+      ;; are covered by that.
+      ;; ---------------------------------------------------------------------------
+
+      (deny file-write-unlink
+        (regex #"/[^/]*\\.key$")
+        (regex #"/\\.dev\\.vars([^/]*)?$")
+        (regex #"/\\.npmrc$")
+        (regex #"/\\.pypirc$")
+        (regex #"/database\\.yml$")
+        (regex #"/credentials\\.json$")
+        (regex #"/\\.git$")
       )
 
       ;; ---------------------------------------------------------------------------
@@ -1344,6 +1372,11 @@ class ClaudeSafe < Formula
 
       (allow file-read* file-write*
         (regex #"/\.git/")
+      )
+
+      ;; Re-allow renaming / deleting .git itself (worktrees, submodules, rm of clones)
+      (allow file-write-unlink
+        (regex #"/\\.git$")
       )
     EOS
 
@@ -1542,6 +1575,11 @@ class ClaudeSafe < Formula
 
       (allow file-read* file-write*
         (regex #"/\.git/")
+      )
+
+      ;; Re-allow renaming / deleting .git itself (worktrees, submodules, rm of clones)
+      (allow file-write-unlink
+        (regex #"/\\.git$")
       )
     EOS
 
