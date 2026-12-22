@@ -6,7 +6,7 @@ class ClaudeSafe < Formula
   homepage "https://github.com/sandstorm/homebrew-tap"
   url "https://github.com/sandstorm/homebrew-tap-placeholder/archive/refs/tags/1.0.0.tar.gz"
   sha256 "bedbe2717586bed363eef050a021b6c5de168ce9228a5ec3529274996d882a95"
-  version "2.19.2"
+  version "2.20.0"
 
   depends_on :macos
   depends_on "eugene1g/safehouse/agent-safehouse"
@@ -83,6 +83,11 @@ class ClaudeSafe < Formula
         --enable=sandbox    Claude Code's own sandbox (/sandbox) inside claude-safe.
                             Re-allows ALL localhost ports (srt proxies bind random
                             high ports) + the srt control socket in \\$TMPDIR.
+        --enable=sockets    Unix sockets, ONLY in a private temp folder that is
+                            created per launch and set as \\$TMPDIR. Sockets of
+                            other programs (tmux, ssh-agent, Docker) stay blocked.
+        --enable=tmp-keys   *.key files, ONLY in that same private temp folder
+                            (throwaway TLS keys in tests). All others stay blocked.
         --enable=intellij   JetBrains IDE integration — classic Claude Code plugin
                             AND the IntelliJ 2026.3+ agent panel ("Air").
                             Re-allows loopback to the discovered IDE ports ONLY,
@@ -140,6 +145,8 @@ class ClaudeSafe < Formula
       NETWORK ISOLATION
         --allow-localhost=PORTS     Comma-separated localhost ports to whitelist
                                     Example: --allow-localhost=3000,5432
+                                    Ranges:  --allow-localhost=20000-20050
+                                    (max. 1000 ports in total)
         --allow-localhost           ALL localhost ports (no port list)
         --allow-localhost=all       Same as the bare flag
         --enable=localhost          Same as the bare flag
@@ -176,6 +183,8 @@ class ClaudeSafe < Formula
 
         claude-safe --allow-localhost=3000    Allow only localhost:3000
         claude-safe --allow-localhost         Allow all localhost ports
+        claude-safe --enable=sockets,tmp-keys --allow-localhost=20000-20050
+                                              Integration tests (sockets, TLS)
 
         claude-safe --show-deny               Show active deny rules
 
@@ -316,6 +325,8 @@ class ClaudeSafe < Formula
       enable_sdd=false
       enable_sandbox=false
       enable_intellij=false
+      enable_sockets=false
+      enable_tmp_keys=false
       _enable_filtered=""
       _filter_special() {
         local value="$1" name
@@ -329,6 +340,10 @@ class ClaudeSafe < Formula
             # $TMPDIR + proxies on random localhost ports → all localhost.
             enable_sandbox=true
             allow_localhost_all=true
+          elif [[ "$name" == "sockets" ]]; then
+            enable_sockets=true
+          elif [[ "$name" == "tmp-keys" ]]; then
+            enable_tmp_keys=true
           elif [[ "$name" == "localhost" ]]; then
             # --enable=localhost is a synonym for --allow-localhost (all ports)
             allow_localhost_all=true
@@ -597,13 +612,32 @@ class ClaudeSafe < Formula
       (allow network-inbound (local ip "localhost:*"))
       EOSB
         else
+          # PORT or FROM-TO. SBPL has no port ranges → one rule set per port.
+          # Limited to 1000 ports in total: large profiles start slowly (10000
+          # ports: 4 s) and from about 20000 ports sandbox-exec fails.
+          _port_count=0
           IFS=',' read -ra _ports <<< "$allow_localhost_ports"
           for _port in "${_ports[@]}"; do
-            cat >> "$_tmpprofile" <<EOSB
-      (allow network-outbound (remote ip "localhost:$_port"))
-      (allow network-bind (local ip "localhost:$_port"))
-      (allow network-inbound (local ip "localhost:$_port"))
-      EOSB
+            _port="${_port//[[:space:]]/}"
+            if [[ ! "$_port" =~ ^[0-9]{1,5}(-[0-9]{1,5})?$ ]]; then
+              echo "claude-safe: --allow-localhost: '$_port' is not a port or range (e.g. 3000 or 20000-20050)" >&2
+              exit 1
+            fi
+            _port_from=$((10#${_port%-*}))
+            _port_to=$((10#${_port#*-}))
+            if (( _port_from < 1 || _port_to > 65535 || _port_from > _port_to )); then
+              echo "claude-safe: --allow-localhost: invalid port range '$_port'" >&2
+              exit 1
+            fi
+            _port_count=$((_port_count + _port_to - _port_from + 1))
+            if (( _port_count > 1000 )); then
+              echo "claude-safe: --allow-localhost: more than 1000 ports — use --allow-localhost without a list to open all ports" >&2
+              exit 1
+            fi
+            for (( _p = _port_from; _p <= _port_to; _p++ )); do
+              echo "(allow network-outbound (remote ip \\"localhost:$_p\\"))"
+              echo "(allow network-bind network-inbound (local ip \\"localhost:$_p\\"))"
+            done >> "$_tmpprofile"
           done
         fi
         safehouse_args+=("--append-profile=$_tmpprofile")
@@ -798,6 +832,8 @@ class ClaudeSafe < Formula
           {
             printf 'claude-safe=%s\\0' "#{version}"
             printf 'pwd=%s\\0' "$PWD"
+            # Their profile is added later: its random path would change the key.
+            printf 'sockets=%s tmp-keys=%s\\0' "$enable_sockets" "$enable_tmp_keys"
             for _oc_arg in "${safehouse_args[@]}" "${_deny_profile_args[@]}"; do
               if [[ "$_oc_arg" == --append-profile=* && -f "${_oc_arg#--append-profile=}" ]]; then
                 printf 'profile\\0'
@@ -877,6 +913,162 @@ class ClaudeSafe < Formula
         else
           echo "⚠️  opencode-safe: --standalone/--server given by you — not adding --standalone. Private state ${_oc_key} (${_oc_state_home})" >&2
         fi
+      fi
+
+      # ---------------------------------------------------------------------------
+      # --enable=sockets / --enable=tmp-keys: private temp folder
+      #
+      # Each launch gets a fresh /tmp/cs-<uid>/<random>, exported as TMPDIR (which
+      # safehouse passes on). Only in there:
+      #   sockets    unix sockets may be bound and connected to
+      #   tmp-keys   *.key files may be read, renamed and deleted
+      #
+      # Why not all of /tmp and $TMPDIR: sockets of unsandboxed programs live
+      # there (tmux, ssh-agent, editors) — connecting to one can be a sandbox
+      # escape. The short path also helps with the 104-byte limit for sockets.
+      #
+      # The grants depend on the path, so host sockets and real keys must not be
+      # MOVED into the folder:
+      #   - sockets elsewhere cannot be renamed, deleted or hardlinked
+      #   - *.key elsewhere: guards profile
+      #   - folders holding a key or socket at launch (and their parents), and all
+      #     folders directly in /tmp, cannot be renamed or deleted
+      # Not covered: folders that receive a key or socket after launch.
+      # ---------------------------------------------------------------------------
+      if [[ "$enable_sockets" == true || "$enable_tmp_keys" == true ]]; then
+        # Created while TMPDIR is still the host's: the profile stays outside.
+        _ptprofile=$(_mktemp_profile private-tmp)
+
+        _pt_parent="/tmp/cs-${UID}"
+        mkdir -p "$_pt_parent" || exit 1
+        # /tmp is shared between users: refuse a folder someone else created.
+        if [[ -L "$_pt_parent" || ! -O "$_pt_parent" ]]; then
+          echo "claude-safe: $_pt_parent is not a directory owned by you — refusing to use it" >&2
+          exit 1
+        fi
+        chmod 700 "$_pt_parent" || exit 1
+        # Drop folders of old sessions.
+        find "$_pt_parent" -mindepth 1 -maxdepth 1 -mtime +30 -exec rm -rf {} + 2>/dev/null
+        _pt_dir="$(mktemp -d "${_pt_parent}/XXXXXX")" || exit 1
+
+        # Folders the agent can write to, i.e. could move something out of.
+        _pt_roots=("/private/tmp")
+        _pt_user_tmp="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null)"
+        [[ -n "$_pt_user_tmp" ]] && _pt_roots+=("$(dirname "$_pt_user_tmp")")
+        _pt_add_dirs() {
+          local d
+          local IFS=':'
+          set -f
+          for d in $1; do
+            case "$d" in
+              '~') d="$HOME" ;;
+              '~/'*) d="$HOME/${d#\\~/}" ;;
+            esac
+            [[ -n "$d" ]] && _pt_roots+=("$d")
+          done
+          set +f
+        }
+        _pt_workdir="$PWD"
+        _pt_prev=""
+        for _pt_arg in "${safehouse_args[@]}"; do
+          case "$_pt_prev" in
+            --add-dirs) _pt_add_dirs "$_pt_arg" ;;
+            --workdir)  _pt_workdir="$_pt_arg" ;;
+          esac
+          case "$_pt_arg" in
+            --add-dirs=*) _pt_add_dirs "${_pt_arg#--add-dirs=}" ;;
+            --workdir=*)  _pt_workdir="${_pt_arg#--workdir=}" ;;
+          esac
+          _pt_prev="$_pt_arg"
+        done
+        _pt_add_dirs "${SAFEHOUSE_ADD_DIRS:-}"
+        [[ -n "$_pt_workdir" ]] && _pt_roots+=("$_pt_workdir")
+        # .safehouse only counts if trusted; locking its folders anyway is harmless.
+        if [[ -f "${_pt_workdir:-.}/.safehouse" ]]; then
+          while IFS= read -r _pt_line || [[ -n "$_pt_line" ]]; do
+            [[ "$_pt_line" == add-dirs=* ]] && _pt_add_dirs "${_pt_line#add-dirs=}"
+          done < "${_pt_workdir:-.}/.safehouse"
+        fi
+
+        _pt_find=()
+        [[ "$enable_tmp_keys" == true ]] && _pt_find+=(-name '*.key')
+        if [[ "$enable_sockets" == true ]]; then
+          [[ ${#_pt_find[@]} -gt 0 ]] && _pt_find+=(-o)
+          _pt_find+=(-type s)
+        fi
+
+        # Every folder from a hit up to its root, one per line.
+        _pt_locked="$(
+          for _pt_root in "${_pt_roots[@]}"; do
+            _pt_root="$(cd "$_pt_root" 2>/dev/null && pwd -P)" || continue
+            find "$_pt_root" \\( "${_pt_find[@]}" \\) -print0 2>/dev/null |
+              while IFS= read -r -d '' _pt_hit; do
+                _pt_d="${_pt_hit%/*}"
+                if [[ "$_pt_d" == *$'\\n'* ]]; then
+                  echo "!newline"
+                  continue
+                fi
+                while [[ -n "$_pt_d" && "$_pt_d" == "$_pt_root"* ]]; do
+                  printf '%s\\n' "$_pt_d"
+                  _pt_d="${_pt_d%/*}"
+                done
+              done
+          done | sort -u
+        )"
+        if [[ "$_pt_locked" == *'!newline'* ]]; then
+          echo "claude-safe: a folder holding a *.key file or socket has a line break in its name — refusing, because it cannot be locked safely" >&2
+          exit 1
+        fi
+
+        _pt_rx="^(/private)?$(_deny_escape_regex "$_pt_dir")"
+        {
+          echo '(version 1)'
+          echo ';; Generated by claude-safe: private temp folder'
+          echo ''
+          echo ';; Private folders of other sessions: off limits.'
+          echo "(deny file-read* file-write* (require-all"
+          echo "  (regex #\\"^(/private)?${_pt_parent}/[^/]+\\")"
+          echo "  (require-not (regex #\\"${_pt_rx}(/|\\$)\\"))))"
+          echo ''
+          echo ';; Nothing may be moved in from elsewhere (see claude-safe).'
+          echo "(deny file-write-unlink (require-all (vnode-type DIRECTORY)"
+          echo "  (regex #\\"^(/private)?/tmp/[^/]+\\$\\")))"
+          if [[ -n "$_pt_locked" ]]; then
+            echo '(deny file-write-unlink'
+            while IFS= read -r _pt_d; do
+              echo "  (literal \\"$(_deny_escape_sb "$_pt_d")\\")"
+            done <<< "$_pt_locked"
+            echo ')'
+          fi
+          if [[ "$enable_sockets" == true ]]; then
+            echo "(deny file-write-unlink file-link (require-all (vnode-type SOCKET)"
+            echo "  (require-not (regex #\\"${_pt_rx}/\\"))))"
+            echo ''
+            echo "(allow network-bind network-inbound"
+            echo "  (local unix-socket (path-regex #\\"${_pt_rx}/.+\\$\\")))"
+            echo "(allow network-outbound"
+            echo "  (remote unix-socket (path-regex #\\"${_pt_rx}/.+\\$\\")))"
+          elif [[ "$enable_sandbox" == true ]]; then
+            echo ';; --enable=sandbox: srt puts its socket in $TMPDIR, which is now here.'
+            echo "(allow network-bind network-inbound"
+            echo "  (local unix-socket (path-regex #\\"${_pt_rx}/srt-[^/]*[.]sock\\$\\")))"
+            echo "(allow network-outbound"
+            echo "  (remote unix-socket (path-regex #\\"${_pt_rx}/srt-[^/]*[.]sock\\$\\")))"
+          fi
+          if [[ "$enable_tmp_keys" == true ]]; then
+            echo ''
+            echo "(allow file-read* file-write-unlink"
+            echo "  (regex #\\"${_pt_rx}/(.+/)?[^/]*[.]key\\$\\"))"
+          fi
+        } > "$_ptprofile"
+        safehouse_args+=("--append-profile=$_ptprofile")
+
+        export TMPDIR="$_pt_dir"
+
+        _pt_what=""
+        [[ "$enable_sockets" == true ]] && _pt_what="unix sockets"
+        [[ "$enable_tmp_keys" == true ]] && _pt_what="${_pt_what:+$_pt_what and }*.key files"
+        echo "🔌 claude-safe: ${_pt_what} allowed only in ${_pt_dir} (\\$TMPDIR)" >&2
       fi
 
       # Deny lists go LAST, after every other profile → nothing re-allows them.
@@ -1691,6 +1883,8 @@ class ClaudeSafe < Formula
         'localhost:Re-allow ALL localhost ports'
         'sdd:SDD decision-graph skill (localhost proxy + .git) — needed for /sdd'
         'sandbox:Claude Code /sandbox (ALL localhost + srt socket)'
+        'sockets:Unix sockets in a private temp folder only'
+        'tmp-keys:*.key files in a private temp folder only'
         'intellij:JetBrains IDE integration — native diff viewer, /ide, plugin startup'
         '1password:1Password integration'
         'agent-browser:Agent browser (implies chromium)'
@@ -1753,7 +1947,7 @@ class ClaudeSafe < Formula
         '--ds4[Use DS4 chat instead of Claude]' \\
         '--ds4-agent[Use the DS4 agent instead of Claude]' \\
         '--show-deny[Print the generated .claude-safe-deny profile]' \\
-        '--allow-localhost=[Whitelist localhost ports (or "all")]:ports: ' \\
+        '--allow-localhost=[Whitelist localhost ports, e.g. 3000,20000-20050 (or "all")]:ports: ' \\
         '--allow-localhost[Whitelist ALL localhost ports]' \\
         '(-)--[Stop processing safehouse args]' \\
         '*::: :->cmd_args' && return
@@ -1878,6 +2072,10 @@ class ClaudeSafe < Formula
     # DS4 is optional — without a checkout, ds4-safe must fail with a clear hint.
     output = shell_output("DS4_HOME=#{testpath}/nonexistent #{bin}/ds4-safe 2>&1", 1)
     assert_match "DS4 executable not found", output
+
+    # A bad port range must abort instead of producing a broken profile.
+    output = shell_output("cd #{testpath} && HOME=#{testpath} #{bin}/claude-safe --allow-localhost=5-1 2>&1", 1)
+    assert_match "invalid port range", output
 
     # Deny lists: a bad pattern must abort with file:line, not be applied blindly.
     (testpath/".claude-safe-deny").write("**/nope\n")

@@ -61,6 +61,8 @@ Custom profiles (claude-safe specific):
 | `--enable=localhost` | Re-allow **all** localhost ports (synonym for bare `--allow-localhost`) |
 | `--enable=sdd` | SDD decision-graph skill (required for the `/sdd` skill). Re-allows localhost binding (Claude Code's own nested sandbox proxy needs it) + `.git` access |
 | `--enable=sandbox` | Claude Code's own sandbox (`/sandbox`) inside claude-safe. Re-allows **all** localhost ports (srt's proxies bind random high ports; SBPL has no port ranges) + the srt control socket in `$TMPDIR` |
+| `--enable=sockets` | Unix sockets, **only** in a private temp folder — see [Sockets and test keys](#sockets-and-test-keys) |
+| `--enable=tmp-keys` | `*.key` files, **only** in that same private temp folder |
 | `--enable=intellij` | JetBrains IDE integration (Claude Code plugin). Whitelists **only** the IDE's WebSocket port on loopback and passes the plugin's env vars through — see [IntelliJ / JetBrains](#intellij--jetbrains) |
 
 Safehouse built-in features (pass-through, comma-separated): `1password`, `agent-browser`, `browser-native-messaging`, `chromium-full`, `chromium-headless`, `cleanshot`, `clipboard`, `cloud-credentials`, `cloud-storage`, `docker`, `electron`, `keychain`, `kubectl`, `lldb`, `macos-gui`, `microphone`, `playwright-chrome`, `process-control`, `shell-init`, `spotlight`, `ssh`, `vscode`, `xcode`, `all-agents`, `all-apps`, `wide-read`.
@@ -76,6 +78,7 @@ Localhost/loopback traffic is blocked by default. Re-enable it per run:
 
 ```bash
 claude-safe --allow-localhost=3000,5432   # only these ports
+claude-safe --allow-localhost=20000-20050 # a range (max. 1000 ports in total)
 claude-safe --allow-localhost             # all ports
 claude-safe --allow-localhost=all         # all ports (same thing)
 claude-safe --enable=localhost            # all ports (same thing)
@@ -83,6 +86,23 @@ claude-safe --enable=sandbox              # all ports + srt socket (Claude Code 
 ```
 
 Run `claude-safe -h` for the full, always-current list.
+
+### Sockets and test keys
+
+Integration tests often need unix sockets or throwaway TLS keys. Both are blocked by default and can be enabled separately:
+
+```bash
+claude-safe --enable=sockets                # unix sockets
+claude-safe --enable=tmp-keys               # *.key files
+claude-safe --enable=sockets,tmp-keys       # both
+```
+
+Either flag creates a fresh folder `/tmp/cs-<uid>/<random>` and passes it to the agent as `$TMPDIR`. Sockets and `*.key` files work **only in there**. Sockets of other programs (tmux, ssh-agent, Docker) and all other `*.key` files stay blocked. Folders older than 30 days are removed at launch.
+
+- Go's `t.TempDir()` and Python's `tempfile` follow `$TMPDIR`. Plain `mktemp` on macOS does not: use `mktemp "$TMPDIR/x.XXXXXX"`. Hardcoded paths such as `/tmp/app.sock` stay blocked.
+- So that nothing can be moved into the private folder, the agent cannot rename or delete folders that contain a key (with `tmp-keys`) or a socket (with `sockets`) at launch, nor folders directly in `/tmp`. Folders that receive a real key or a socket *after* launch are not protected.
+
+`scripts/check-claude-safe.sh` checks these rules against the installed version. Run it in a normal terminal, not inside claude-safe.
 
 ### Deny lists (`.claude-safe-deny`)
 
